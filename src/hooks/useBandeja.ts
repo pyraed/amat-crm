@@ -10,7 +10,7 @@
 //  y el operador no podría tomar ni cerrar conversaciones.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { LoanLead, Message } from '@/lib/types'
 import { SysUser } from '@/domain/entities/users'
 import { ESTADOS_FINALES } from '@/domain/entities/leadStatus'
@@ -22,12 +22,15 @@ import { fetchFlujoMap } from '@/services/consulta.service'
 
 const LIMITE_BANDEJA = 50
 const ESTADOS_FINALES_BANDEJA = ['finalizado','closed','rejected','not_interested','resolved','unresolved','sin_respuesta']
+const MSG_BATCH = 1000
+const MSG_MAX = 5000
 
 export function useBandeja(
   me: SysUser | null,
   tab: string,
   messages: Message[],
-  initialMessages: Message[],
+  setMessages: React.Dispatch<React.SetStateAction<Message[]>>,
+  setDataReady: (ready: boolean) => void,
   setSelectedPhone: (p: string | null) => void,
   setVistaMode: (m: 'cola' | 'mis_chats') => void,
   cargarMensajes: (phone: string) => void,
@@ -44,50 +47,74 @@ export function useBandeja(
   const [bandejaSearch, setBandejaSearch]   = useState('')
   const [soloNoLeidos, setSoloNoLeidos]     = useState(false)
   const [editandoFlujo, setEditandoFlujo]   = useState(false)
+  const initialLoadDone = useRef(false)
 
-  // Carga inicial desde los initialMessages del SSR
+  // Carga inicial: mensajes de los últimos 30 días desde el cliente
   useEffect(()=>{
-    fetchCerradosMes().then(n => setCerradosMesCount(n))
-    fetchInboundMes().then(n => setInboundMesCount(n))
+    if(!me || initialLoadDone.current) return
+    initialLoadDone.current = true
 
-    const phones = [...new Set(initialMessages.map(m=>m.phone_number))].filter(Boolean)
-    if(phones.length === 0) return
+    ;(async () => {
+      const desde = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString()
+      const { supabase } = await import('@/lib/supabase')
 
-    const BATCH = 200
-    const chunks = (arr: string[]) =>
-      Array.from({length: Math.ceil(arr.length/BATCH)}, (_,i) => arr.slice(i*BATCH,(i+1)*BATCH))
+      // Cargar mensajes en lotes
+      let allMsgs: Message[] = []
+      let from = 0
+      while(true) {
+        const { data: batch } = await supabase
+          .from('amat_messages')
+          .select('id, phone_number, body, direction, sender, created_at, media_url, media_type')
+          .gte('created_at', desde)
+          .order('created_at', { ascending: false })
+          .range(from, from + MSG_BATCH - 1)
 
-    // Cargar leads activos de los phones con mensajes — solo los del operador actual
-    // Los leads de otros operadores no deben entrar en botLeads
-    Promise.all(chunks(phones).map(chunk =>
-      import('@/lib/supabase').then(({supabase}) =>
-        supabase.from('amat_loan_leads')
-          .select('*')
-          .in('phone_number', chunk)
-          .not('status', 'in', '("finalizado","rejected","not_interested","resolved","unresolved","sin_respuesta","closed")')
-          .eq('archived', false)
-          .is('assigned_to', null)  // solo sin asignar en carga inicial
-          .then(({data}) => data || [])
-      )
-    )).then(results => {
-      const all = results.flat() as LoanLead[]
-      const seen = new Set<string>()
-      const unique = all.filter(l => {
-        const key = l.phone_number || String(l.id)
-        if(seen.has(key)) return false
-        seen.add(key)
-        return true
-      })
-      setBotLeads(prev => {
-        const merged = [...unique]
-        prev.forEach(l => { if(!merged.find(x=>x.id===l.id)) merged.push(l) })
-        return merged
-      })
-    })
+        if(!batch || batch.length === 0) break
+        allMsgs = allMsgs.concat(batch as Message[])
+        if(batch.length < MSG_BATCH || allMsgs.length >= MSG_MAX) break
+        from += MSG_BATCH
+      }
 
-    // Cargar flujoMap inicial
-    fetchFlujoMap(phones).then(map => setFlujoMap(map))
-  },[initialMessages]) // eslint-disable-line
+      setMessages(allMsgs)
+
+      // En paralelo: contadores, leads y flujos
+      const phones = [...new Set(allMsgs.map(m=>m.phone_number))].filter(Boolean)
+
+      fetchCerradosMes().then(n => setCerradosMesCount(n))
+      fetchInboundMes().then(n => setInboundMesCount(n))
+
+      if(phones.length > 0) {
+        const CHUNK = 200
+        const chunks = (arr: string[]) =>
+          Array.from({length: Math.ceil(arr.length/CHUNK)}, (_,i) => arr.slice(i*CHUNK,(i+1)*CHUNK))
+
+        const [leadsResults] = await Promise.all([
+          Promise.all(chunks(phones).map(chunk =>
+            supabase.from('amat_loan_leads')
+              .select('*')
+              .in('phone_number', chunk)
+              .not('status', 'in', '("finalizado","rejected","not_interested","resolved","unresolved","sin_respuesta","closed")')
+              .eq('archived', false)
+              .is('assigned_to', null)
+              .then(({data}) => data || [])
+          )),
+          fetchFlujoMap(phones).then(map => setFlujoMap(map)),
+        ])
+
+        const all = leadsResults.flat() as LoanLead[]
+        const seen = new Set<string>()
+        const unique = all.filter(l => {
+          const key = l.phone_number || String(l.id)
+          if(seen.has(key)) return false
+          seen.add(key)
+          return true
+        })
+        setBotLeads(unique)
+      }
+
+      setDataReady(true)
+    })()
+  },[me]) // eslint-disable-line
 
   // Cargar leads asignados + cola al entrar al tab de bandeja
   useEffect(()=>{
@@ -138,12 +165,9 @@ export function useBandeja(
 
   const bandejaLeads = allLeads.filter(l => {
     if(!l.phone_number) return false
-    // Mostrar si: tiene mensajes en memoria, está asignado al operador actual,
-    // o acaba de ser tomado (status contacted con assigned_to recién seteado)
     const tieneMsg    = phonesConMensajes.includes(l.phone_number)
     const esDelOp     = l.assigned_to === me?.username
     const recienTomado = ['contacted','contactado'].includes(l.status||'') && l.assigned_to === me?.username
-    // Si está asignado a OTRO operador, nunca mostrar en esta bandeja
     if(l.assigned_to && l.assigned_to !== me?.username) return false
     if(!tieneMsg && !esDelOp && !recienTomado) return false
     if(ESTADOS_FINALES_BANDEJA.includes(l.status||'')) return false
@@ -178,9 +202,6 @@ export function useBandeja(
       ...(opts?.extraFields || {}),
     }
 
-    // CAMBIO: el lead ya NO se remueve de botLeads al cambiar a estado final.
-    // Permanece en Mis Chats hasta que el operador haga click en "Finalizar chat".
-    // finalizarChat es la función que remueve el lead de la bandeja.
     setBotLeads(prev => prev.map(l => l.id === lead.id ? { ...l, ...upd } : l))
     setColaLeadsState(prev => prev.map(l => l.id === lead.id ? { ...l, ...upd } : l))
     if(nuevoStatus === 'closed' || nuevoStatus === 'resolved') {
@@ -199,12 +220,6 @@ export function useBandeja(
     await cambiarEstado(lead, status, { notes })
   }
 
-  /**
-   * Finaliza explícitamente una conversación.
-   * Es la ÚNICA función que archiva un lead y lo remueve de Mis Chats.
-   * El operador debe haber seleccionado un estado antes de llamar a esta función.
-   * Las validaciones (estado seleccionado, alerta de estado previo) las hace BandejaClient.
-   */
   const finalizarChat = async (lead: LoanLead) => {
     const res = await archivarLead(lead)
     if (!res.ok) { alert('❌ No se pudo finalizar el chat. Intentá de nuevo.'); return { ok: false } }

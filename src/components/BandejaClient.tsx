@@ -46,12 +46,9 @@ type VentaForm = {
 
 const PAGE_SIZE = 50
 
-type Props = { initialLeads: LoanLead[]; initialMessages: Message[] }
 type Tab = 'bandeja' | 'consultas' | 'base' | 'formularios' | 'reportes'
 
-
-
-export default function BandejaClient({ initialLeads, initialMessages }: Props) {
+export default function BandejaClient() {
 
   // ── Auth ──────────────────────────────────────────────────────────────────
   const auth = useAuth()
@@ -66,13 +63,14 @@ export default function BandejaClient({ initialLeads, initialMessages }: Props) 
   const [tab, setTab]         = useState<Tab>('bandeja')
   const [tabLoading, setTabLoading] = useState(false)
   const [mounted, setMounted] = useState(false)
+  const [dataReady, setDataReady] = useState(false)
   const msgEndRef = useRef<HTMLDivElement>(null)
 
   // Montaje — SSR hydration guard
   useEffect(()=>{ setMounted(true) },[])
 
   // ── Messages (global) ─────────────────────────────────────────────────────
-  const [messages, setMessages]   = useState<Message[]>(initialMessages)
+  const [messages, setMessages]   = useState<Message[]>([])
   const [vistaMode, setVistaMode] = useState<'cola'|'mis_chats'>('cola')
 
   // selectedPhone y currentChatMsgs viven aquí porque los necesitan
@@ -95,7 +93,8 @@ export default function BandejaClient({ initialLeads, initialMessages }: Props) 
   }
 
   const bandeja = useBandeja(
-    me, tab, messages, initialMessages,
+    me, tab, messages,
+    setMessages, setDataReady,
     setSelectedPhoneAndRef, setVistaMode,
     cargarMensajesInline,
   )
@@ -543,6 +542,27 @@ export default function BandejaClient({ initialLeads, initialMessages }: Props) 
       rememberMe={rememberMe} handleRememberMe={handleRememberMe}
       handleLogin={handleLogin}
     />
+  )
+
+  if(!dataReady) return (
+    <div style={{display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',height:'100vh',background:'#0F172A',fontFamily:"'DM Sans',system-ui,sans-serif",gap:24}}>
+      <div style={{position:'relative',width:64,height:64}}>
+        <div style={{
+          position:'absolute',inset:0,borderRadius:'50%',
+          border:'3px solid rgba(59,130,246,0.15)',
+        }} />
+        <div style={{
+          position:'absolute',inset:0,borderRadius:'50%',
+          border:'3px solid transparent',borderTopColor:'#3B82F6',
+          animation:'spin 0.8s linear infinite',
+        }} />
+      </div>
+      <div style={{textAlign:'center'}}>
+        <div style={{color:'white',fontSize:18,fontWeight:600,marginBottom:6}}>AMAT CRM</div>
+        <div style={{color:'#94A3B8',fontSize:13}}>Cargando conversaciones…</div>
+      </div>
+      <style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style>
+    </div>
   )
 
   // ══════════════════════════════════════════
